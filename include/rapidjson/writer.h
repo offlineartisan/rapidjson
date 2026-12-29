@@ -29,7 +29,9 @@
 #include <intrin.h>
 #pragma intrinsic(_BitScanForward)
 #endif
-#ifdef RAPIDJSON_SSE42
+#ifdef RAPIDJSON_AVX2
+#include <immintrin.h>
+#elif defined(RAPIDJSON_SSE42)
 #include <nmmintrin.h>
 #elif defined(RAPIDJSON_SSE2)
 #include <emmintrin.h>
@@ -581,7 +583,94 @@ inline bool Writer<StringBuffer>::WriteDouble(double d) {
     return true;
 }
 
-#if defined(RAPIDJSON_SSE2) || defined(RAPIDJSON_SSE42)
+#if defined(RAPIDJSON_AVX2)
+template<>
+inline bool Writer<StringBuffer>::ScanWriteUnescapedString(StringStream& is, size_t length) {
+    if (kWriteDefaultFlags & kWriteValidateEncodingFlag)
+        return RAPIDJSON_LIKELY(is.Tell() < length);
+
+    if (!RAPIDJSON_LIKELY(is.Tell() < length))
+        return false;
+
+    const char* p = is.src_;
+    const char* end = is.head_ + length;
+    const size_t remaining = static_cast<size_t>(end - p);
+    char* out = os_->PushUnsafe(remaining);
+
+    if (remaining >= 32) {
+        const __m256i dq = _mm256_set1_epi8('\"');
+        const __m256i bs = _mm256_set1_epi8('\\');
+        const __m256i sp = _mm256_set1_epi8(0x1F);
+
+        const char* const end32 = p + (remaining & ~static_cast<size_t>(31));
+        for (; p != end32; p += 32, out += 32) {
+            const __m256i s = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p));
+            const __m256i t1 = _mm256_cmpeq_epi8(s, dq);
+            const __m256i t2 = _mm256_cmpeq_epi8(s, bs);
+            const __m256i t3 = _mm256_cmpeq_epi8(_mm256_max_epu8(s, sp), sp); // s < 0x20 <=> max(s, 0x1F) == 0x1F
+            const __m256i x = _mm256_or_si256(_mm256_or_si256(t1, t2), t3);
+            unsigned r = static_cast<unsigned>(_mm256_movemask_epi8(x));
+            _mm256_storeu_si256(reinterpret_cast<__m256i *>(out), s);
+            if (RAPIDJSON_UNLIKELY(r != 0)) {   // some of characters is escaped
+                size_t len;
+#ifdef _MSC_VER         // Find the index of first escaped
+                unsigned long offset;
+                _BitScanForward(&offset, static_cast<unsigned long>(r));
+                len = static_cast<size_t>(offset);
+#else
+                len = static_cast<size_t>(__builtin_ctz(r));
+#endif
+                p += len;
+                os_->Pop(static_cast<size_t>(end - p));
+                is.src_ = p;
+                return true;
+            }
+        }
+    }
+
+    if (static_cast<size_t>(end - p) >= 16) {
+        const __m128i dq = _mm_set1_epi8('\"');
+        const __m128i bs = _mm_set1_epi8('\\');
+        const __m128i sp = _mm_set1_epi8(0x1F);
+
+        const __m128i s = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p));
+        const __m128i t1 = _mm_cmpeq_epi8(s, dq);
+        const __m128i t2 = _mm_cmpeq_epi8(s, bs);
+        const __m128i t3 = _mm_cmpeq_epi8(_mm_max_epu8(s, sp), sp);
+        const __m128i x = _mm_or_si128(_mm_or_si128(t1, t2), t3);
+        unsigned r = static_cast<unsigned>(_mm_movemask_epi8(x));
+        _mm_storeu_si128(reinterpret_cast<__m128i *>(out), s);
+        if (RAPIDJSON_UNLIKELY(r != 0)) {
+            size_t len;
+#ifdef _MSC_VER
+            unsigned long offset;
+            _BitScanForward(&offset, static_cast<unsigned long>(r));
+            len = static_cast<size_t>(offset);
+#else
+            len = static_cast<size_t>(__builtin_ctz(r));
+#endif
+            p += len;
+            os_->Pop(static_cast<size_t>(end - p));
+            is.src_ = p;
+            return true;
+        }
+        p += 16;
+        out += 16;
+    }
+
+    while (p < end) {
+        if (RAPIDJSON_UNLIKELY(static_cast<unsigned char>(*p) < 0x20 || *p == '\"' || *p == '\\')) {
+            os_->Pop(static_cast<size_t>(end - p));
+            is.src_ = p;
+            return true;
+        }
+        *out++ = *p++;
+    }
+
+    is.src_ = p;
+    return false;
+}
+#elif defined(RAPIDJSON_SSE2) || defined(RAPIDJSON_SSE42)
 template<>
 inline bool Writer<StringBuffer>::ScanWriteUnescapedString(StringStream& is, size_t length) {
     if (kWriteDefaultFlags & kWriteValidateEncodingFlag)
