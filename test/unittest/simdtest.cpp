@@ -17,7 +17,9 @@
 
 // __SSE2__ and __SSE4_2__ are recognized by gcc, clang, and the Intel compiler.
 // We use -march=native with gmake to enable -msse2 and -msse4.2, if supported.
-#if defined(__SSE4_2__)
+#if defined(__AVX2__)
+#  define RAPIDJSON_AVX2
+#elif defined(__SSE4_2__)
 #  define RAPIDJSON_SSE42
 #elif defined(__SSE2__)
 #  define RAPIDJSON_SSE2
@@ -39,7 +41,9 @@ RAPIDJSON_DIAG_OFF(effc++)
 
 using namespace rapidjson_simd;
 
-#ifdef RAPIDJSON_SSE2
+#ifdef RAPIDJSON_AVX2
+#define SIMD_SUFFIX(name) name##_AVX2
+#elif defined(RAPIDJSON_SSE2)
 #define SIMD_SUFFIX(name) name##_SSE2
 #elif defined(RAPIDJSON_SSE42)
 #define SIMD_SUFFIX(name) name##_SSE42
@@ -251,27 +255,31 @@ TEST(SIMD, SIMD_SUFFIX(ScanWriteUnescapedString_UTF8)) {
         }
     }
 
-    // Verify stopping at exact escape position inside unaligned UTF-8 strings across all lanes.
+    // Verify stopping at exact escape position inside unaligned UTF-8 strings across all lanes
+    // (len=50 exercises 32B AVX2, 16B SSE2 step, and <16B scalar tail; len=24 exercises 16B entry).
     const char escapes[] = { '\0', '\x1F', '\"', '\\' };
-    for (size_t offset = 0; offset < 16; offset += 5) {
-        for (size_t ei = 0; ei < sizeof(escapes); ei++) {
-            for (size_t escPos = 0; escPos < 65; escPos++) {
-                char work[SIMD_SIZE_ALIGN(96 + 32)];
-                memcpy(work, buffer, 96 + 32);
-                char* s = work + offset;
-                s[escPos] = escapes[ei];
-                const size_t len = 65;
+    const size_t escLens[] = { 24, 50, 65 };
+    for (size_t li = 0; li < sizeof(escLens) / sizeof(escLens[0]); li++) {
+        const size_t len = escLens[li];
+        for (size_t offset = 0; offset < 16; offset += 5) {
+            for (size_t ei = 0; ei < sizeof(escapes); ei++) {
+                for (size_t escPos = 0; escPos < len; escPos++) {
+                    char work[SIMD_SIZE_ALIGN(96 + 32)];
+                    memcpy(work, buffer, 96 + 32);
+                    char* s = work + offset;
+                    s[escPos] = escapes[ei];
 
-                StringBuffer sb;
-                sb.Reserve(2 + len * 6);
-                ScanWriteTestWriter writer(sb);
-                StringStream is(s);
-                bool hasMore = writer.ScanWrite(is, len);
-                EXPECT_TRUE(hasMore);
-                EXPECT_EQ(escPos, is.Tell());
-                EXPECT_EQ(escPos, sb.GetSize());
-                if (escPos > 0) {
-                    EXPECT_EQ(0, memcmp(sb.GetString(), s, escPos));
+                    StringBuffer sb;
+                    sb.Reserve(2 + len * 6);
+                    ScanWriteTestWriter writer(sb);
+                    StringStream is(s);
+                    bool hasMore = writer.ScanWrite(is, len);
+                    EXPECT_TRUE(hasMore);
+                    EXPECT_EQ(escPos, is.Tell());
+                    EXPECT_EQ(escPos, sb.GetSize());
+                    if (escPos > 0) {
+                        EXPECT_EQ(0, memcmp(sb.GetString(), s, escPos));
+                    }
                 }
             }
         }
